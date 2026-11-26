@@ -6,7 +6,7 @@ import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { main, findRiskKeyword } from './facebook-auto-reply.mjs';
+import { main, findRiskKeyword, loadConfig } from './facebook-auto-reply.mjs';
 
 const PAGE = { id: 'P1', name: 'Bao Qua Tang', access_token: 'PAGE_TOKEN' };
 const PAGE2 = { id: 'P2', name: 'Trang thu hai', access_token: 'PAGE2_TOKEN' };
@@ -137,6 +137,7 @@ async function run(world, { token = 'PAGE_TOKEN', config = {}, env = {} } = {}) 
     configFile,
     JSON.stringify({
       reply_messages: ['Cảm ơn Anh Chị, liên hệ 0876123333'],
+      send_private_message: true,
       delay_between_replies_ms: 0,
       risk_keywords: ['khiếu nại', 'phạt'],
       ...config,
@@ -360,4 +361,31 @@ test('nhan tin xong ma tra loi cong khai loi: lan sau lam not, khong nhan tin tr
   assert.equal(world.calls.messages.length, 1, 'khong gui tin nhan lan 2');
   assert.equal(world.calls.posts.length, 1);
   assert.doesNotMatch(second.output, /Tin nhắn riêng gửi không được/);
+});
+
+test('cau hinh that: chi tra loi tren fanpage, dung noi dung anh Bao duyet, khong nhan tin rieng', async () => {
+  const config = await loadConfig();
+  assert.equal(config.send_private_message, false);
+  assert.equal(config.skip_risk_keywords, false);
+  assert.deepEqual(config.reply_messages, [
+    'Cảm ơn Anh Chị đã quan tâm đến sản phẩm bên em, Anh Chị để lại SĐT hoặc liên hệ 0876123333',
+  ]);
+
+  const graph = await startFakeGraph({
+    feed: { P1: ['post1'] },
+    posts: { post1: [comment('c1', { message: '.' }), comment('c2', { message: 'giá?' })] },
+  });
+  const lines = [];
+  try {
+    // Khong truyen AUTO_REPLY_CONFIG -> dung dung file auto-reply/config.json se chay tren GitHub.
+    const exitCode = await main({ FB_PAGE_TOKEN: 'PAGE_TOKEN', FB_GRAPH_BASE: graph.base }, { log: (text) => lines.push(text) });
+    assert.equal(exitCode, 0);
+  } finally {
+    graph.close();
+  }
+  assert.equal(graph.calls.messages.length, 0);
+  assert.deepEqual(graph.calls.posts.map((item) => item.commentId).sort(), ['c1', 'c2']);
+  assert.ok(graph.calls.posts.every((item) => item.message === config.reply_messages[0]));
+  assert.match(lines.join('\n'), /Đã trả lời trên fanpage lần này: 2/);
+  assert.doesNotMatch(lines.join('\n'), /tin nhắn riêng/i);
 });

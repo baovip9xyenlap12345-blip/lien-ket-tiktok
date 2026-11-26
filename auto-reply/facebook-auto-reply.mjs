@@ -1,8 +1,9 @@
 // Tu dong tra loi binh luan tren Trang Facebook cua Bao Qua Tang.
 //
 // Cach hoat dong: moi lan chay, quet cac bai viet gan day cua Trang, tim binh luan
-// cua khach ma Trang CHUA tra loi, roi (1) gui tin nhan rieng vao Messenger cho nguoi
-// binh luan va (2) tra loi cong khai ngay duoi binh luan, bang noi dung trong config.json.
+// cua khach ma Trang CHUA tra loi, roi tra loi cong khai ngay duoi binh luan bang noi
+// dung trong config.json. Dang dat CHI tra loi tren fanpage; bat send_private_message
+// trong config.json neu sau nay muon gui them tin nhan rieng vao Messenger.
 // Khong luu trang thai o dau ca: "da tra loi hay chua" duoc doc thang tu Facebook,
 // nen chay lai bao nhieu lan cung khong tra loi trung.
 //
@@ -20,7 +21,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 export const DEFAULT_CONFIG = {
   reply_messages: [],
-  send_private_message: true,
+  send_private_message: false,
   private_messages: [],
   max_posts: 25,
   include_ads_posts: true,
@@ -352,16 +353,16 @@ const PRIVATE_REASONS = {
   errors: 'lỗi liên tiếp khi nhắn tin - vẫn trả lời công khai bình thường.',
 };
 
-function summarize(pageName, stats, dryRun) {
+function summarize(pageName, stats, dryRun, sendsPrivate) {
   const lines = [
     `### ${pageName}${dryRun ? ' (CHẠY THỬ - không đăng gì)' : ''}`,
     `- Bài viết đã quét: ${stats.posts}`,
     `- Bình luận đã xem: ${stats.scanned}`,
-    `- Đã trả lời công khai lần này: ${stats.replied}`,
-    `- Đã gửi tin nhắn riêng lần này: ${stats.privateSent}`,
+    `- Đã trả lời trên fanpage lần này: ${stats.replied}`,
     `- Đã có trả lời từ trước: ${stats.alreadyReplied}`,
   ];
   if (dryRun) lines.push(`- Sẽ trả lời nếu chạy thật: ${stats.pending}`);
+  if (sendsPrivate) lines.push(`- Đã gửi tin nhắn riêng lần này: ${stats.privateSent}`);
   if (stats.riskFlagged) lines.push(`- CẦN ANH XEM (bình luận có từ khóa rủi ro như khiếu nại, bồi thường): ${stats.riskFlagged}`);
   if (stats.privateFailed) lines.push(`- Tin nhắn riêng gửi không được: ${stats.privateFailed}`);
   if (stats.privateUnavailable) lines.push(`- TIN NHẮN RIÊNG CHƯA CHẠY: ${PRIVATE_REASONS[stats.privateUnavailable.reason]} (${stats.privateUnavailable.detail})`);
@@ -394,7 +395,7 @@ export async function main(env = process.env, { fetchImpl = fetch, log = console
     const budget = { remaining: config.max_replies_per_run };
     for (const page of pages) {
       const stats = await runForPage({ page, config, fetchImpl, base, version, dryRun, now: Date.now(), sleep, budget });
-      report.push(summarize(page.name || page.id, stats, dryRun));
+      report.push(summarize(page.name || page.id, stats, dryRun, config.send_private_message));
       // Bao do (GitHub gui email) khi can nguoi xem: bi chan spam, hoac loi ma khong tra loi duoc gi.
       if (stats.stoppedBy === 'spam_block' || stats.stoppedBy === 'repeated_errors') exitCode = 1;
     }

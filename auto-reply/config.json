@@ -2,7 +2,7 @@
   "reply_messages": [
     "Cảm ơn Anh Chị đã quan tâm đến sản phẩm bên em, Anh Chị để lại SĐT hoặc liên hệ 0876123333"
   ],
-  "send_private_message": true,
+  "send_private_message": false,
   "private_messages": [],
   "max_posts": 25,
   "include_ads_posts": true,
