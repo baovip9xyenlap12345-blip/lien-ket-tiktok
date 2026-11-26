@@ -18,7 +18,7 @@ function comment(id, { from, message = 'Giá bao nhiêu shop?', age = 1, replies
 
 // Dung may chu gia lap cac canh Graph API ma script dung toi.
 async function startFakeGraph(world) {
-  const calls = { posts: [], tokensInUrl: 0, badAuth: 0 };
+  const calls = world.calls ||= { posts: [], messages: [], order: [], tokensInUrl: 0, badAuth: 0 };
   const tokenOwner = (token) => {
     if (token === 'USER_TOKEN') return { id: 'U1', name: 'Nguoi dung he thong', user: true };
     return [PAGE, PAGE2].find((item) => item.access_token === token) || null;
@@ -60,6 +60,21 @@ async function startFakeGraph(world) {
     const parts = url.pathname.split('/').filter(Boolean).slice(1); // bo "v23.0"
     const [node, edge] = parts;
 
+    if (req.method === 'POST' && edge === 'messages') {
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      assert.match(req.headers['content-type'], /application\/json/);
+      const body = JSON.parse(raw);
+      const commentId = body.recipient?.comment_id;
+      if (node !== owner.id || !findComment(commentId)) return fail(400, 100, 'Invalid recipient');
+      if (world.failMessageCode) return fail(400, world.failMessageCode, 'Simulated messaging failure');
+      if ((world.unreachable || []).includes(commentId)) return fail(400, 551, 'This person is not available right now');
+      if (calls.messages.some((item) => item.commentId === commentId)) return fail(400, 10900, 'Activity already replied to');
+      calls.messages.push({ commentId, text: body.message?.text, pageId: owner.id });
+      calls.order.push(`msg:${commentId}`);
+      return send(200, { recipient_id: 'psid', message_id: `m${calls.messages.length}` });
+    }
+
     if (req.method === 'POST' && edge === 'comments') {
       let raw = '';
       for await (const chunk of req) raw += chunk;
@@ -67,6 +82,11 @@ async function startFakeGraph(world) {
       const target = findComment(node);
       if (!target) return fail(400, 100, 'Unsupported post request');
       if (world.failReplyCode) return fail(400, world.failReplyCode, 'Simulated failure');
+      if (world.failReplyOnce) {
+        world.failReplyOnce = false;
+        return fail(500, 2, 'Temporary failure');
+      }
+      calls.order.push(`reply:${node}`);
       target.replies.push({ from: { id: owner.id } });
       calls.posts.push({ commentId: node, message, pageId: owner.id });
       return send(200, { id: `${node}_reply${calls.posts.length}` });
@@ -154,21 +174,24 @@ test('tra loi binh luan khach chua duoc tra loi, bo qua cac truong hop con lai',
       ],
     },
   };
-  const { exitCode, calls, output } = await run(world);
+  const { exitCode, calls, output } = await run(world, { config: { skip_risk_keywords: true } });
 
   assert.equal(exitCode, 0);
   assert.deepEqual(calls.posts.map((item) => item.commentId).sort(), ['c_customer_thread', 'c_named', 'c_new']);
+  assert.deepEqual(calls.messages.map((item) => item.commentId).sort(), ['c_customer_thread', 'c_named', 'c_new']);
   assert.ok(calls.posts.every((item) => item.message === 'Cảm ơn Anh Chị, liên hệ 0876123333'));
   assert.equal(calls.tokensInUrl, 0, 'token khong duoc nam trong URL');
-  assert.match(output, /CẦN ANH XỬ LÝ TAY.*: 2/);
+  assert.match(output, /CẦN ANH XEM.*: 2/);
 });
 
 test('chay lai khong tra loi trung', async () => {
   const world = { feed: { P1: ['post1'] }, posts: { post1: [comment('c1'), comment('c2')] } };
-  const first = await run(world);
+  await run(world);
+  assert.equal(world.calls.posts.length, 2);
+  assert.equal(world.calls.messages.length, 2);
   const second = await run(world);
-  assert.equal(first.calls.posts.length, 2);
-  assert.equal(second.calls.posts.length, 0);
+  assert.equal(world.calls.posts.length, 2);
+  assert.equal(world.calls.messages.length, 2);
   assert.match(second.output, /Đã có trả lời từ trước: 2/);
 });
 
@@ -177,6 +200,7 @@ test('chay thu (DRY_RUN) chi dem, khong dang gi', async () => {
   const { calls, output, exitCode } = await run(world, { env: { DRY_RUN: '1' } });
   assert.equal(exitCode, 0);
   assert.equal(calls.posts.length, 0);
+  assert.equal(calls.messages.length, 0);
   assert.match(output, /Sẽ trả lời nếu chạy thật: 2/);
 });
 
@@ -186,10 +210,12 @@ test('ton trong tran so tra loi moi lan chay, lan sau lam not', async () => {
     posts: { post1: Array.from({ length: 5 }, (_, index) => comment(`c${index}`)) },
   };
   const first = await run(world, { config: { max_replies_per_run: 3 } });
-  assert.equal(first.calls.posts.length, 3);
+  assert.equal(world.calls.posts.length, 3);
+  assert.equal(world.calls.messages.length, 3);
   assert.match(first.output, /chạm trần/);
-  const second = await run(world, { config: { max_replies_per_run: 3 } });
-  assert.equal(second.calls.posts.length, 2);
+  await run(world, { config: { max_replies_per_run: 3 } });
+  assert.equal(world.calls.posts.length, 5);
+  assert.equal(world.calls.messages.length, 5);
 });
 
 test('doc het nhieu trang binh luan va nhieu trang tra loi long nhau', async () => {
@@ -267,4 +293,71 @@ test('nhan dien tu khoa rui ro', () => {
   assert.equal(findRiskKeyword('bên em phát hành hóa đơn không', keywords), null); // "phát" khong phai "phạt"
   assert.equal(findRiskKeyword('Giá bao nhiêu shop? ib em', keywords), null);
   assert.equal(findRiskKeyword(undefined, keywords), null);
+});
+
+test('mac dinh: binh luan gi cung nhan tin rieng + tra loi cong khai, ke ca co tu khoa rui ro', async () => {
+  const world = {
+    feed: { P1: ['post1'] },
+    posts: { post1: [comment('c1', { message: '.' }), comment('c2', { message: 'tôi muốn khiếu nại' })] },
+  };
+  const { exitCode, calls, output } = await run(world);
+  assert.equal(exitCode, 0);
+  assert.deepEqual(calls.posts.map((item) => item.commentId).sort(), ['c1', 'c2']);
+  assert.deepEqual(calls.messages.map((item) => item.commentId).sort(), ['c1', 'c2']);
+  assert.ok(calls.messages.every((item) => item.text === 'Cảm ơn Anh Chị, liên hệ 0876123333' && item.pageId === 'P1'));
+  // Voi moi binh luan: nhan tin truoc, tra loi cong khai sau.
+  for (const id of ['c1', 'c2']) assert.ok(calls.order.indexOf(`msg:${id}`) < calls.order.indexOf(`reply:${id}`));
+  assert.match(output, /Đã gửi tin nhắn riêng lần này: 2/);
+  assert.match(output, /CẦN ANH XEM.*: 1/);
+});
+
+test('noi dung tin nhan rieng co the khac noi dung tra loi cong khai', async () => {
+  const world = { feed: { P1: ['post1'] }, posts: { post1: [comment('c1')] } };
+  const { calls } = await run(world, { config: { private_messages: ['Em chào Anh Chị, em gọi tư vấn nhé'] } });
+  assert.equal(calls.messages[0].text, 'Em chào Anh Chị, em gọi tư vấn nhé');
+  assert.equal(calls.posts[0].message, 'Cảm ơn Anh Chị, liên hệ 0876123333');
+});
+
+test('tat nhan tin rieng (send_private_message=false) thi chi tra loi cong khai', async () => {
+  const world = { feed: { P1: ['post1'] }, posts: { post1: [comment('c1')] } };
+  const { calls } = await run(world, { config: { send_private_message: false } });
+  assert.equal(calls.messages.length, 0);
+  assert.equal(calls.posts.length, 1);
+});
+
+test('chua co quyen nhan tin: van tra loi cong khai, bao ro, khong thu nhan tin tiep', async () => {
+  const world = {
+    failMessageCode: 200,
+    feed: { P1: ['post1'] },
+    posts: { post1: [comment('c1'), comment('c2'), comment('c3')] },
+  };
+  const { exitCode, calls, output } = await run(world);
+  assert.equal(exitCode, 0);
+  assert.equal(calls.posts.length, 3);
+  assert.equal(calls.messages.length, 0);
+  assert.match(output, /TIN NHẮN RIÊNG CHƯA CHẠY.*pages_messaging/);
+  assert.match(output, /Tin nhắn riêng gửi không được: 1\n/); // dung thu sau lan dau
+});
+
+test('mot khach khong nhan duoc tin: van tra loi cong khai cho khach do va nhan tin cho khach khac', async () => {
+  const world = {
+    unreachable: ['c2'],
+    feed: { P1: ['post1'] },
+    posts: { post1: [comment('c1'), comment('c2'), comment('c3')] },
+  };
+  const { calls, output } = await run(world);
+  assert.deepEqual(calls.messages.map((item) => item.commentId).sort(), ['c1', 'c3']);
+  assert.equal(calls.posts.length, 3);
+  assert.doesNotMatch(output, /TIN NHẮN RIÊNG CHƯA CHẠY/);
+});
+
+test('nhan tin xong ma tra loi cong khai loi: lan sau lam not, khong nhan tin trung', async () => {
+  const world = { failReplyOnce: true, feed: { P1: ['post1'] }, posts: { post1: [comment('c1')] } };
+  await run(world);
+  assert.equal(world.calls.messages.length, 1);
+  assert.equal(world.calls.posts.length, 0);
+  const second = await run(world);
+  assert.equal(world.calls.messages.length, 1, 'khong gui tin nhan lan 2');
+  assert.equal(world.calls.posts.length, 1);
+  assert.doesNotMatch(second.output, /Tin nhắn riêng gửi không được/);
 });

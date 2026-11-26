@@ -1,7 +1,8 @@
 // Tu dong tra loi binh luan tren Trang Facebook cua Bao Qua Tang.
 //
 // Cach hoat dong: moi lan chay, quet cac bai viet gan day cua Trang, tim binh luan
-// cua khach ma Trang CHUA tra loi, roi tra loi bang noi dung trong config.json.
+// cua khach ma Trang CHUA tra loi, roi (1) gui tin nhan rieng vao Messenger cho nguoi
+// binh luan va (2) tra loi cong khai ngay duoi binh luan, bang noi dung trong config.json.
 // Khong luu trang thai o dau ca: "da tra loi hay chua" duoc doc thang tu Facebook,
 // nen chay lai bao nhieu lan cung khong tra loi trung.
 //
@@ -19,12 +20,14 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 export const DEFAULT_CONFIG = {
   reply_messages: [],
+  send_private_message: true,
+  private_messages: [],
   max_posts: 25,
   include_ads_posts: true,
   max_comment_age_hours: 48,
   max_replies_per_run: 40,
   delay_between_replies_ms: 2000,
-  skip_risk_keywords: true,
+  skip_risk_keywords: false,
   risk_keywords: [],
 };
 
@@ -33,6 +36,11 @@ const TOKEN_ERROR_CODES = new Set([102, 190]);
 const RATE_LIMIT_CODES = new Set([4, 17, 32, 613, 80001]);
 // Bi Facebook chan vi nghi spam: dung ngay, co thu tiep chi lam nang them.
 const SPAM_BLOCK_CODES = new Set([368, 1390008]);
+
+// Facebook chi cho gui 1 tin nhan rieng cho moi binh luan; gui lan 2 se bao ma nay.
+const PRIVATE_ALREADY_SENT_CODES = new Set([10900]);
+// Token/ung dung chua co quyen nhan tin (pages_messaging).
+const PRIVATE_NO_PERMISSION_CODES = new Set([10, 200, 230]);
 
 const COMMENT_PAGES_PER_POST = 5;
 const REPLY_PAGES_PER_COMMENT = 5;
@@ -78,6 +86,10 @@ export function createGraphClient({ token, fetchImpl = fetch, base, version }) {
     const init = { method, headers: { Authorization: `Bearer ${token}` } };
     if (method === 'GET') {
       for (const [key, value] of Object.entries(params || {})) url.searchParams.set(key, value);
+    } else if (method === 'POST_JSON') {
+      init.method = 'POST';
+      init.headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(params || {});
     } else {
       init.body = new URLSearchParams(params || {});
     }
@@ -107,6 +119,7 @@ export function createGraphClient({ token, fetchImpl = fetch, base, version }) {
   return {
     get: (target, params) => request('GET', target, params),
     post: (target, params) => request('POST', target, params),
+    postJson: (target, body) => request('POST_JSON', target, body),
   };
 }
 
@@ -196,9 +209,9 @@ async function collectPendingComments(graph, postId, pageId, cutoff, config, sta
         stats.alreadyReplied += 1;
         continue;
       }
-      if (config.skip_risk_keywords && findRiskKeyword(comment.message, config.risk_keywords)) {
-        stats.riskSkipped += 1;
-        continue;
+      if (findRiskKeyword(comment.message, config.risk_keywords)) {
+        stats.riskFlagged += 1;
+        if (config.skip_risk_keywords) continue;
       }
       pending.push(comment.id);
     }
@@ -213,14 +226,41 @@ export function newStats() {
     scanned: 0,
     tooOld: 0,
     alreadyReplied: 0,
-    riskSkipped: 0,
+    riskFlagged: 0,
     pending: 0,
     replied: 0,
+    privateSent: 0,
+    privateFailed: 0,
+    privateUnavailable: null,
     failed: 0,
     hitRunLimit: false,
     adsPostsUnavailable: false,
     stoppedBy: null,
   };
+}
+
+// Gui tin nhan rieng (Messenger) cho nguoi vua binh luan. Khong bao gio nem loi ra ngoai,
+// tru loi token: nhan tin hong thi van phai tra loi cong khai duoc.
+async function sendPrivateReply(graph, pageId, commentId, text, stats, state) {
+  if (stats.privateUnavailable) return;
+  try {
+    await graph.postJson(`/${pageId}/messages`, {
+      recipient: { comment_id: commentId },
+      message: { text },
+      messaging_type: 'RESPONSE',
+    });
+    stats.privateSent += 1;
+    state.privateFailures = 0;
+  } catch (error) {
+    if (TOKEN_ERROR_CODES.has(error.code)) throw error;
+    if (PRIVATE_ALREADY_SENT_CODES.has(error.code)) return; // lan chay truoc da gui roi
+    stats.privateFailed += 1;
+    state.privateFailures += 1;
+    const detail = `${error.code ?? error.status ?? '?'}: ${error.message}`;
+    if (PRIVATE_NO_PERMISSION_CODES.has(error.code)) stats.privateUnavailable = { reason: 'permission', detail };
+    else if (RATE_LIMIT_CODES.has(error.code) || SPAM_BLOCK_CODES.has(error.code)) stats.privateUnavailable = { reason: 'limited', detail };
+    else if (state.privateFailures >= MAX_CONSECUTIVE_FAILURES) stats.privateUnavailable = { reason: 'errors', detail };
+  }
 }
 
 export async function runForPage({ page, config, fetchImpl, base, version, dryRun, now, sleep, budget }) {
@@ -229,6 +269,8 @@ export async function runForPage({ page, config, fetchImpl, base, version, dryRu
   const cutoff = now - config.max_comment_age_hours * 3600 * 1000;
   let consecutiveFailures = 0;
   let messageIndex = 0;
+  const privateState = { privateFailures: 0 };
+  const privateMessages = config.private_messages.length > 0 ? config.private_messages : config.reply_messages;
 
   const postIds = await listPostIds(graph, page.id, config, stats);
   stats.posts = postIds.length;
@@ -257,7 +299,13 @@ export async function runForPage({ page, config, fetchImpl, base, version, dryRu
       if (dryRun) continue;
 
       const message = config.reply_messages[messageIndex % config.reply_messages.length];
+      const privateText = privateMessages[messageIndex % privateMessages.length];
       messageIndex += 1;
+      // Nhan tin rieng TRUOC, tra loi cong khai SAU: cau tra loi cong khai chinh la dau
+      // "da xu ly". Neu dung giua chung, lan sau lam lai va Facebook tu chan tin nhan trung.
+      if (config.send_private_message) {
+        await sendPrivateReply(graph, page.id, commentId, privateText, stats, privateState);
+      }
       try {
         await graph.post(`/${commentId}/comments`, { message });
         stats.replied += 1;
@@ -283,7 +331,9 @@ export async function runForPage({ page, config, fetchImpl, base, version, dryRu
 
 export async function loadConfig(file = path.join(HERE, 'config.json')) {
   const config = { ...DEFAULT_CONFIG, ...JSON.parse(await readFile(file, 'utf8')) };
-  config.reply_messages = (config.reply_messages || []).map((item) => String(item).trim()).filter(Boolean);
+  const clean = (list) => (list || []).map((item) => String(item).trim()).filter(Boolean);
+  config.reply_messages = clean(config.reply_messages);
+  config.private_messages = clean(config.private_messages);
   if (config.reply_messages.length === 0) {
     throw new Error('config.json chưa có nội dung trả lời (reply_messages).');
   }
@@ -296,16 +346,25 @@ const STOP_REASONS = {
   repeated_errors: 'Lỗi liên tiếp khi đăng trả lời - đã dừng để an toàn.',
 };
 
+const PRIVATE_REASONS = {
+  permission: 'ứng dụng chưa có quyền nhắn tin (pages_messaging) - xem mục "Tin nhắn riêng" trong HUONG-DAN.md. Vẫn trả lời công khai bình thường.',
+  limited: 'Facebook đang giới hạn việc nhắn tin - vẫn trả lời công khai, lần chạy sau thử lại.',
+  errors: 'lỗi liên tiếp khi nhắn tin - vẫn trả lời công khai bình thường.',
+};
+
 function summarize(pageName, stats, dryRun) {
   const lines = [
     `### ${pageName}${dryRun ? ' (CHẠY THỬ - không đăng gì)' : ''}`,
     `- Bài viết đã quét: ${stats.posts}`,
     `- Bình luận đã xem: ${stats.scanned}`,
-    `- Đã trả lời lần này: ${stats.replied}`,
+    `- Đã trả lời công khai lần này: ${stats.replied}`,
+    `- Đã gửi tin nhắn riêng lần này: ${stats.privateSent}`,
     `- Đã có trả lời từ trước: ${stats.alreadyReplied}`,
   ];
   if (dryRun) lines.push(`- Sẽ trả lời nếu chạy thật: ${stats.pending}`);
-  if (stats.riskSkipped) lines.push(`- CẦN ANH XỬ LÝ TAY (có từ khóa rủi ro, không tự trả lời): ${stats.riskSkipped}`);
+  if (stats.riskFlagged) lines.push(`- CẦN ANH XEM (bình luận có từ khóa rủi ro như khiếu nại, bồi thường): ${stats.riskFlagged}`);
+  if (stats.privateFailed) lines.push(`- Tin nhắn riêng gửi không được: ${stats.privateFailed}`);
+  if (stats.privateUnavailable) lines.push(`- TIN NHẮN RIÊNG CHƯA CHẠY: ${PRIVATE_REASONS[stats.privateUnavailable.reason]} (${stats.privateUnavailable.detail})`);
   if (stats.failed) lines.push(`- Lỗi: ${stats.failed}`);
   if (stats.hitRunLimit) lines.push('- Đã chạm trần số trả lời mỗi lần chạy - phần còn lại sẽ làm ở lần sau.');
   if (stats.adsPostsUnavailable) lines.push('- Chưa đọc được bài quảng cáo (token thiếu quyền quảng cáo) - chỉ trả lời bài thường.');
