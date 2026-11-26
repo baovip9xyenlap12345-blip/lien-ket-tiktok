@@ -1,0 +1,45 @@
+name: Tu dong tra loi binh luan Facebook
+
+on:
+  schedule:
+    # 5 phut/lan (GitHub co the tre vai phut vao gio cao diem)
+    - cron: '*/5 * * * *'
+    # Moi tuan 1 lan: giu cho lich khong bi GitHub tu tat sau 60 ngay repo khong co thay doi
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Chay thu: chi dem, KHONG dang tra loi'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: write
+
+# Khong cho 2 lan chay chong len nhau (tranh tra loi trung)
+concurrency:
+  group: fb-auto-reply
+  cancel-in-progress: false
+
+jobs:
+  reply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Giu lich chay luon bat
+        if: github.event.schedule == '17 3 * * 1'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/auto-reply.yml/enable"
+
+      - name: Tra loi binh luan
+        env:
+          FB_PAGE_TOKEN: ${{ secrets.FB_PAGE_TOKEN }}
+          FB_PAGE_IDS: ${{ vars.FB_PAGE_IDS }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+        run: node auto-reply/facebook-auto-reply.mjs
