@@ -41,7 +41,8 @@ Xong. Từ lần quét kế tiếp hệ thống tự chạy.
 Mở https://github.com/baovip9xyenlap12345-blip/lien-ket-tiktok/actions → chọn **"Tu dong tra loi binh luan Facebook"**:
 
 - **Run workflow** → tick *Chay thu* → Run: chỉ đếm xem sẽ trả lời bao nhiêu bình luận, không đăng gì.
-- Bấm vào một lần chạy bất kỳ để xem báo cáo theo từng fanpage: quét bao nhiêu bài, trả lời bao nhiêu, bao nhiêu bình luận cần anh xem.
+- Bấm vào một lần chạy bất kỳ để xem báo cáo. Dòng đầu ghi **"Số fanpage đang chạy: N"** kèm tên từng fanpage — thiếu fanpage nào tức là fanpage đó chưa được gán ở Việc 1, bước 4. Bên dưới là số liệu từng fanpage: quét bao nhiêu bài, trả lời bao nhiêu, bao nhiêu bình luận cần anh xem.
+- Một fanpage bị lỗi riêng (ví dụ thiếu quyền) không làm dừng các fanpage khác; lần chạy đó báo đỏ để anh biết.
 - Nếu mã hỏng/hết hạn hoặc Facebook chặn vì nghi spam: lần chạy báo đỏ và GitHub gửi email cho anh.
 
 ## Chỉnh sửa (không cần biết code)
@@ -53,7 +54,8 @@ Sửa file `auto-reply/config.json` ngay trên GitHub (bấm biểu tượng bú
 | `reply_messages` | Nội dung trả lời. Thêm nhiều câu thì hệ thống xoay vòng (giảm nguy cơ Facebook coi là spam vì lặp y hệt). | 1 câu |
 | `max_comment_age_hours` | Chỉ xử lý bình luận mới hơn số giờ này | 48 |
 | `max_posts` | Quét bao nhiêu bài mới nhất của mỗi fanpage | 25 |
-| `max_replies_per_run` | Trần số bình luận trả lời mỗi lần quét (tính chung các fanpage) | 40 |
+| `max_replies_per_run` | Trần số bình luận trả lời mỗi lần quét, tính **riêng cho từng fanpage** | 40 |
+| `max_run_minutes` | Mỗi lần quét chạy tối đa bao nhiêu phút; chưa xong thì lần sau làm tiếp, bắt đầu từ fanpage khác (xoay vòng) | 7 |
 | `skip_risk_keywords` | `false` = trả lời mọi bình luận. Đổi `true` nếu anh muốn bình luận có từ khóa rủi ro để lại cho anh tự trả lời. | false |
 | `risk_keywords` | Danh sách từ khóa rủi ro | xem file |
 | `send_private_message` | `false` = chỉ trả lời trên fanpage. (Xem mục "Nếu sau này muốn nhắn tin riêng".) | false |

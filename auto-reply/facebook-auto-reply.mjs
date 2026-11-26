@@ -27,6 +27,7 @@ export const DEFAULT_CONFIG = {
   include_ads_posts: true,
   max_comment_age_hours: 48,
   max_replies_per_run: 40,
+  max_run_minutes: 7,
   delay_between_replies_ms: 2000,
   skip_risk_keywords: false,
   risk_keywords: [],
@@ -235,6 +236,7 @@ export function newStats() {
     privateUnavailable: null,
     failed: 0,
     hitRunLimit: false,
+    outOfTime: false,
     adsPostsUnavailable: false,
     stoppedBy: null,
   };
@@ -264,7 +266,7 @@ async function sendPrivateReply(graph, pageId, commentId, text, stats, state) {
   }
 }
 
-export async function runForPage({ page, config, fetchImpl, base, version, dryRun, now, sleep, budget }) {
+export async function runForPage({ page, config, fetchImpl, base, version, dryRun, now, sleep, budget, deadline = Infinity }) {
   const graph = createGraphClient({ token: page.token, fetchImpl, base, version });
   const stats = newStats();
   const cutoff = now - config.max_comment_age_hours * 3600 * 1000;
@@ -293,6 +295,10 @@ export async function runForPage({ page, config, fetchImpl, base, version, dryRu
     stats.pending += pending.length;
 
     for (const commentId of pending) {
+      if (Date.now() >= deadline) {
+        stats.outOfTime = true;
+        return stats;
+      }
       if (budget.remaining <= 0) {
         stats.hitRunLimit = true;
         return stats;
@@ -368,6 +374,7 @@ function summarize(pageName, stats, dryRun, sendsPrivate) {
   if (stats.privateUnavailable) lines.push(`- TIN NHẮN RIÊNG CHƯA CHẠY: ${PRIVATE_REASONS[stats.privateUnavailable.reason]} (${stats.privateUnavailable.detail})`);
   if (stats.failed) lines.push(`- Lỗi: ${stats.failed}`);
   if (stats.hitRunLimit) lines.push('- Đã chạm trần số trả lời mỗi lần chạy - phần còn lại sẽ làm ở lần sau.');
+  if (stats.outOfTime) lines.push('- Hết thời gian của lần chạy này - phần còn lại sẽ làm ở lần sau.');
   if (stats.adsPostsUnavailable) lines.push('- Chưa đọc được bài quảng cáo (token thiếu quyền quảng cáo) - chỉ trả lời bài thường.');
   if (stats.stoppedBy) lines.push(`- DỪNG SỚM: ${STOP_REASONS[stats.stoppedBy]}${stats.lastError ? ` (${stats.lastError})` : ''}`);
   return lines.join('\n');
@@ -392,12 +399,33 @@ export async function main(env = process.env, { fetchImpl = fetch, log = console
     const pages = await resolvePages({ token, fetchImpl, base, version, onlyPageIds });
     if (pages.length === 0) throw new Error('Token không quản lý Trang nào (hoặc FB_PAGE_IDS không khớp).');
 
-    const budget = { remaining: config.max_replies_per_run };
-    for (const page of pages) {
-      const stats = await runForPage({ page, config, fetchImpl, base, version, dryRun, now: Date.now(), sleep, budget });
-      report.push(summarize(page.name || page.id, stats, dryRun, config.send_private_message));
-      // Bao do (GitHub gui email) khi can nguoi xem: bi chan spam, hoac loi ma khong tra loi duoc gi.
-      if (stats.stoppedBy === 'spam_block' || stats.stoppedBy === 'repeated_errors') exitCode = 1;
+    report.push(`**Số fanpage đang chạy: ${pages.length}** — ${pages.map((item) => item.name || item.id).join(', ')}`);
+
+    // Moi lan chay bat dau tu mot fanpage khac nhau (xoay vong), de khi nhieu fanpage ma
+    // het gio giua chung thi khong fanpage nao bi bo doi mai.
+    const startedAt = Date.now();
+    const deadline = startedAt + config.max_run_minutes * 60 * 1000;
+    const offset = Math.floor(startedAt / (5 * 60 * 1000)) % pages.length;
+    const ordered = [...pages.slice(offset), ...pages.slice(0, offset)];
+
+    for (const page of ordered) {
+      const name = page.name || page.id;
+      if (Date.now() >= deadline) {
+        report.push(`### ${name}\n- Chưa tới lượt trong lần chạy này (hết thời gian) - lần sau sẽ được ưu tiên.`);
+        continue;
+      }
+      try {
+        // Tran so tra loi tinh RIENG cho tung fanpage, fanpage dong khach khong an phan fanpage khac.
+        const budget = { remaining: config.max_replies_per_run };
+        const stats = await runForPage({ page, config, fetchImpl, base, version, dryRun, now: Date.now(), sleep, budget, deadline });
+        report.push(summarize(name, stats, dryRun, config.send_private_message));
+        // Bao do (GitHub gui email) khi can nguoi xem: bi chan spam, hoac loi ma khong tra loi duoc gi.
+        if (stats.stoppedBy === 'spam_block' || stats.stoppedBy === 'repeated_errors') exitCode = 1;
+      } catch (error) {
+        // Mot fanpage loi (vd thieu quyen rieng fanpage do) khong duoc lam dung cac fanpage con lai.
+        exitCode = 1;
+        report.push(`### ${name}\n- LỖI, fanpage này chưa được xử lý: ${error.code ?? error.status ?? ''} ${error.message}`.trimEnd());
+      }
     }
   } catch (error) {
     exitCode = 1;

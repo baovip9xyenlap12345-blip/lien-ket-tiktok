@@ -97,6 +97,9 @@ async function startFakeGraph(world) {
       if (!owner.user) return fail(400, 100, 'Tried accessing nonexisting field (accounts)');
       return send(200, { data: [PAGE, PAGE2] });
     }
+    if (edge === 'feed' && (world.brokenPages || []).includes(node)) {
+      return fail(403, 10, 'This endpoint requires the pages_read_engagement permission');
+    }
     if (edge === 'feed') {
       return send(200, { data: (world.feed[node] || []).map((id) => ({ id })) });
     }
@@ -388,4 +391,44 @@ test('cau hinh that: chi tra loi tren fanpage, dung noi dung anh Bao duyet, khon
   assert.ok(graph.calls.posts.every((item) => item.message === config.reply_messages[0]));
   assert.match(lines.join('\n'), /Đã trả lời trên fanpage lần này: 2/);
   assert.doesNotMatch(lines.join('\n'), /tin nhắn riêng/i);
+});
+
+test('nhieu fanpage: tran tra loi tinh rieng tung fanpage, bao cao liet ke du cac fanpage', async () => {
+  const world = {
+    feed: { P1: ['post1'], P2: ['post2'] },
+    posts: {
+      post1: Array.from({ length: 4 }, (_, index) => comment(`a${index}`)),
+      post2: Array.from({ length: 4 }, (_, index) => comment(`b${index}`)),
+    },
+  };
+  const { calls, output } = await run(world, { token: 'USER_TOKEN', config: { max_replies_per_run: 3, send_private_message: false } });
+  const perPage = (id) => calls.posts.filter((item) => item.pageId === id).length;
+  assert.equal(perPage('P1'), 3);
+  assert.equal(perPage('P2'), 3);
+  assert.match(output, /Số fanpage đang chạy: 2/);
+  assert.match(output, /### Bao Qua Tang/);
+  assert.match(output, /### Trang thu hai/);
+});
+
+test('mot fanpage loi khong lam dung cac fanpage con lai', async () => {
+  const world = {
+    feed: { P2: ['post2'] }, // P1 khong co feed -> gia lap loi rieng cua P1
+    brokenPages: ['P1'],
+    posts: { post2: [comment('b1')] },
+  };
+  const { exitCode, calls, output } = await run(world, { token: 'USER_TOKEN', config: { send_private_message: false } });
+  assert.equal(exitCode, 1, 'co fanpage loi thi phai bao do de anh Bao biet');
+  assert.deepEqual(calls.posts.map((item) => `${item.pageId}:${item.commentId}`), ['P2:b1']);
+  assert.match(output, /### Bao Qua Tang\n- LỖI, fanpage này chưa được xử lý/);
+});
+
+test('het thoi gian giua chung: dung em, fanpage chua toi luot duoc bao ro', async () => {
+  const world = {
+    feed: { P1: ['post1'], P2: ['post2'] },
+    posts: { post1: [comment('a1')], post2: [comment('b1')] },
+  };
+  const { exitCode, calls, output } = await run(world, { token: 'USER_TOKEN', config: { max_run_minutes: 0 } });
+  assert.equal(exitCode, 0);
+  assert.equal(calls.posts.length, 0);
+  assert.equal((output.match(/Chưa tới lượt trong lần chạy này/g) || []).length, 2);
 });
